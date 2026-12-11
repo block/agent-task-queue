@@ -10,7 +10,8 @@ authors = [
 ]
 license = "Apache-2.0"
 dependencies = [
-    "fastmcp>=2.14.4",
+    "fastmcp>=2.14.4,<3",
+    "psutil>=6.1",
 ]
 
 [project.scripts]
@@ -33,4 +34,4 @@ select = ["E4", "E7", "E9", "F"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["."]
-only-include = ["task_queue.py", "tq.py", "queue_core.py"]
+only-include = ["task_queue.py", "tq.py", "queue_core.py", "windows_job.py"]

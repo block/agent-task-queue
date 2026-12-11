@@ -12,6 +12,7 @@ import signal
 import shlex
 import sqlite3
 import subprocess
+import psutil
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -526,6 +527,8 @@ def is_process_alive(pid: int) -> bool:
     """Check if a process ID exists on the host OS."""
     if pid is None:
         return False
+    if os.name == "nt":
+        return psutil.pid_exists(pid)
     try:
         os.kill(pid, 0)
         return True
@@ -547,17 +550,18 @@ def is_task_queue_process(pid: int) -> bool:
 
     try:
         import subprocess
-
-        result = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "args="],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode != 0:
-            return False
-
-        cmdline = result.stdout.strip().lower()
+        if os.name == "nt":
+            cmdline = subprocess.list2cmdline(psutil.Process(pid).cmdline()).lower()
+        else:
+            result = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "args="],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if result.returncode != 0:
+                return False
+            cmdline = result.stdout.strip().lower()
         known_entrypoints = {
             "task_queue",
             "task_queue.py",
@@ -589,6 +593,9 @@ def kill_process_tree(pid: int):
     """Kill a process and all its children via process group."""
     if not pid or not is_process_alive(pid):
         return
+    if os.name == "nt":
+        raise RuntimeError(
+            f"Refusing unverified Windows PID-tree termination for {pid}; use the owning CLI Job Object.")
     try:
         # Kill the entire process group (works because we use start_new_session=True)
         os.killpg(pid, signal.SIGTERM)
@@ -670,6 +677,11 @@ def cleanup_queue(
         if not is_task_queue_process(runner["pid"]):
             child = runner["child_pid"]
             if child and is_process_alive(child):
+                if os.name == "nt":
+                    raise RuntimeError(
+                        f"Queue owner {runner['pid']} exited but recorded child PID {child} is alive. "
+                        "Refusing to signal a possibly reused PID; inspect the owned job before retrying."
+                    )
                 log(
                     f"WARNING: Parent PID {runner['pid']} died. Killing orphan child PID {child}..."
                 )
@@ -713,6 +725,11 @@ def cleanup_queue(
     ).fetchall()
 
     for task in stale:
+        if os.name == "nt":
+            raise RuntimeError(
+                f"Queue task {task['id']} exceeded the stale-lock age. "
+                "Refusing automatic PID-based cancellation; inspect its live owner and job."
+            )
         if task["child_pid"]:
             kill_process_tree(task["child_pid"])
         conn.execute("DELETE FROM queue WHERE id = ?", (task["id"],))
@@ -729,6 +746,10 @@ def cleanup_queue(
 
 def release_lock(conn, task_id: int):
     """Release a queue lock by deleting the task entry."""
+    if os.name == "nt":
+        conn.execute("DELETE FROM queue WHERE id = ?", (task_id,))
+        conn.commit()
+        return
     try:
         conn.execute("DELETE FROM queue WHERE id = ?", (task_id,))
         conn.commit()

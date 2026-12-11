@@ -167,6 +167,20 @@ The sidecar defaults to `$TASK_QUEUE_DATA_DIR` or `/tmp/agent-task-queue`. It vi
 
 ## Installation
 
+### Native Windows CLI
+
+The `tq.py` CLI supports native Windows with Python 3.10+ and `psutil`. Windows subprocesses are contained in an owned, uniquely named global Job Object: timeout, Ctrl+C/Ctrl+Break, or abrupt CLI exit terminates descendants. Remaining descendants are stopped and verified through retained process handles before queue occupancy is released. Stale rows are retained while their named job has active processes; PID liveness checks never send signals. Legacy rows without verified job ownership fail closed instead of killing a possibly reused PID.
+
+For a CLI-only setup, create a virtual environment and install `psutil>=6.1`, then run:
+
+```powershell
+& '.\.venv\Scripts\python.exe' '.\tq.py' --data-dir 'C:\work\shared-queue' run -q global -C 'C:\work\project' python.exe build.py
+```
+
+Every cooperating caller must use the same explicit absolute data directory. Windows enforces the exact queue name `global` and capacity one. Queue waiting time is separate from the command timeout; `-t 0` disables command timeout. Commands execute directly with Windows argument quoting; invoke `cmd.exe /c ...` or `powershell.exe -File ...` explicitly for shell syntax. Queue-wide `clear` is disabled on Windows because deleting live occupancy records breaks serialization. A corrupt database is not automatically replaced. Keep any existing workload-specific mutex or authorization policy inside the queued command. Run `python tests\test_windows_cli_lifecycle.py` for owned-process lifecycle regression coverage. The test only starts tiny Python fixtures and preserves its logs in a temporary directory.
+
+This Windows support is CLI-only. Do not start the MCP server on Windows: its remaining asynchronous cancellation paths still require POSIX process groups. No MCP client configuration change is needed for CLI use.
+
 ```bash
 uvx agent-task-queue@latest
 ```
