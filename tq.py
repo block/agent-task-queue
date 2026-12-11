@@ -45,6 +45,7 @@ from queue_core import (
 # Unique identifier for this CLI instance - used to detect orphaned tasks
 # from previous CLI instances even if the PID is reused
 CLI_INSTANCE_ID = str(uuid.uuid4())[:8]
+WINDOWS_JOB = None
 
 
 def get_paths(args) -> QueuePaths:
@@ -154,6 +155,8 @@ def cmd_list(args):
 
 def cmd_clear(args):
     """Clear all tasks from the queue."""
+    if os.name == "nt":
+        raise RuntimeError("Clearing Windows queue rows can release live jobs. Stop owned CLI jobs instead.")
     paths = get_paths(args)
     json_output = getattr(args, "json", False)
 
@@ -269,6 +272,20 @@ def cleanup_queue(
     queue_capacities: dict[str, int] | None = None,
 ):
     """Clean up queue (wrapper for CLI)."""
+    if os.name == "nt":
+        rows = conn.execute(
+            "SELECT id, server_id FROM queue WHERE queue_name = ?", (queue_name,)
+        ).fetchall()
+        for row in rows:
+            name = row["server_id"]
+            if not name or not name.startswith("Global\\agent-task-queue-"):
+                raise RuntimeError(
+                    f"Queue row {row['id']} lacks verified Windows job ownership. "
+                    "Do not clear it automatically; inspect the original owner.")
+            if not WINDOWS_JOB.recorded_job_active(name):
+                conn.execute("DELETE FROM queue WHERE id = ?", (row["id"],))
+        conn.commit()
+        return
     for target_queue in cleanup_targets_for_queue(conn, queue_name, queue_capacities):
         _cleanup_queue(conn, target_queue, paths.metrics_path, DEFAULT_MAX_LOCK_AGE_MINUTES)
 
@@ -392,16 +409,24 @@ def wait_for_turn(
 
 def cmd_run(args):
     """Run a command through the task queue."""
+    global CLI_INSTANCE_ID, WINDOWS_JOB
     if not args.run_command:
         print("Error: No command specified", file=sys.stderr)
         sys.exit(1)
 
-    # Use shlex.join to properly quote arguments with spaces
-    command = shlex.join(args.run_command)
+    # Windows argv executes directly; POSIX commands retain shell syntax.
+    command = subprocess.list2cmdline(args.run_command) if os.name == "nt" else shlex.join(args.run_command)
+    windows_job = None
+    if os.name == "nt":
+        from windows_job import WindowsJob
+        CLI_INSTANCE_ID = "Global\\agent-task-queue-" + str(uuid.uuid4())
+        windows_job = WINDOWS_JOB = WindowsJob(CLI_INSTANCE_ID)
     working_dir = os.path.abspath(args.dir) if args.dir else os.getcwd()
     try:
         queue_name = normalize_queue_name(args.queue)
         queue_capacities = get_queue_capacities(args)
+        if os.name == "nt" and (queue_name != "global" or queue_capacities not in ({}, {"global": 1})):
+            raise ValueError("Windows CLI requires queue global, capacity 1; remove other queue overrides.")
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -413,11 +438,16 @@ def cmd_run(args):
         sys.exit(1)
 
     paths = get_paths(args)
+    if os.name == "nt" and not args.data_dir:
+        raise RuntimeError("Windows CLI requires --data-dir with the common absolute shared queue directory.")
+    if os.name == "nt" and not paths.data_dir.is_absolute():
+        raise RuntimeError("Windows --data-dir must be absolute; use the shared queue directory.")
     paths.data_dir.mkdir(parents=True, exist_ok=True)
     task_origin = collect_task_origin(working_dir)
 
     # Ensure database exists and is valid (recover if corrupted)
-    ensure_db(paths)
+    if os.name != "nt":
+        ensure_db(paths)
 
     # Get database connection
     with get_db(paths.db_path) as conn:
@@ -443,15 +473,25 @@ def cmd_run(args):
 
         print("\n[tq] Interrupted. Cleaning up...")
         if proc and proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
+            if os.name == "nt":
+                windows_job.stop_children()
                 proc.wait(timeout=5)
-            except Exception:
+            else:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    proc.wait(timeout=5)
                 except Exception:
-                    pass
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except Exception:
+                        pass
+        if windows_job:
+            windows_job.stop_children()
         if task_id:
+            if os.name == "nt":
+                release_lock(conn, task_id)
+                conn.close()
+                sys.exit(130)
             try:
                 release_lock(conn, task_id)
             except Exception:
@@ -464,6 +504,8 @@ def cmd_run(args):
 
     signal.signal(signal.SIGINT, cleanup_handler)
     signal.signal(signal.SIGTERM, cleanup_handler)
+    if os.name == "nt":
+        signal.signal(signal.SIGBREAK, cleanup_handler)
 
     try:
         # Run cleanup BEFORE inserting - this clears orphaned tasks that would otherwise
@@ -484,12 +526,12 @@ def cmd_run(args):
         # This preserves rich output (progress bars, colors, etc.)
         # nosec B602: shell=True is intentional - this CLI tool executes user-provided
         # commands, similar to bash -c or make. Users control their own CLI arguments.
-        # Shell features (pipes, redirects, globs) are required for build commands.
+        # Windows callers invoke their shell explicitly when they need shell syntax.
         proc = subprocess.Popen(
-            command,
-            shell=True,  # nosec B602
+            args.run_command if os.name == "nt" else command,
+            shell=os.name != "nt",  # nosec B602
             cwd=working_dir,
-            start_new_session=True,  # For clean process group kill
+            start_new_session=os.name != "nt",
         )
 
         # Record child PID for zombie protection
@@ -503,10 +545,13 @@ def cmd_run(args):
             proc.wait(timeout=timeout if timeout else None)
         except subprocess.TimeoutExpired:
             print(f"\n[tq] TIMEOUT after {timeout}s")
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
+            if os.name == "nt":
+                windows_job.stop_children()
+            else:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
             proc.wait()
             log_metric(
                 paths,
@@ -559,11 +604,16 @@ def cmd_run(args):
 
     finally:
         if not cleaned_up:
+            if windows_job:
+                windows_job.stop_children()
             if task_id:
-                try:
+                if os.name == "nt":
                     release_lock(conn, task_id)
-                except Exception:
-                    pass
+                else:
+                    try:
+                        release_lock(conn, task_id)
+                    except Exception:
+                        pass
             try:
                 conn.close()
             except Exception:
