@@ -10,7 +10,7 @@ authors = [
 ]
 license = "Apache-2.0"
 dependencies = [
-    "fastmcp>=2.14.4",
+    "fastmcp>=2.14.4,<4",
 ]
 
 [project.scripts]
