@@ -24,8 +24,12 @@ from pathlib import Path
 
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_context
-from fastmcp.tools.tool import ToolResult
 from mcp.types import TextContent
+
+try:
+    from fastmcp.tools import ToolResult
+except ImportError:
+    from fastmcp.tools.tool import ToolResult
 
 # Import shared queue infrastructure
 from queue_core import (

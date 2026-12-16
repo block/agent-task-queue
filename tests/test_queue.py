@@ -218,7 +218,8 @@ async def test_single_task_execution(client):
             },
         )
 
-        output = str(result)
+        assert result.structured_content["result"]["status"] == "success"
+        output = result.content[0].text
         assert "SUCCESS" in output
         assert "exit=0" in output
 
